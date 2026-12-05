@@ -40,6 +40,8 @@ const (
 	ipStackAuto   = "auto"
 	ipStackGVisor = "gvisor"
 	ipStackMips   = "mips"
+
+	wgNetWarnThrottle = 2 * time.Second
 )
 
 type wireguardGoDevice interface {
@@ -55,15 +57,16 @@ type WireGuard struct {
 	tunDevice wireguardDevice
 	resolver  resolver.Resolver
 
-	runCtx        context.Context
-	runCancel     context.CancelFunc
-	deviceMutex   sync.Mutex
-	initOk        atomic.Bool
-	initMutex     sync.Mutex
-	initErr       error
-	option        WireGuardOption
-	connectAddr   M.Socksaddr
-	localPrefixes []netip.Prefix
+	runCtx          context.Context
+	runCancel       context.CancelFunc
+	deviceMutex     sync.Mutex
+	initOk          atomic.Bool
+	initMutex       sync.Mutex
+	initErr         error
+	option          WireGuardOption
+	connectAddr     M.Socksaddr
+	localPrefixes   []netip.Prefix
+	lastNetWarnNano atomic.Int64
 
 	serverAddrMap   map[M.Socksaddr]netip.AddrPort
 	serverAddrTime  atomic.TypedValue[time.Time]
@@ -297,14 +300,51 @@ func newWireguardDevice(stack ipStack) (wireguardDevice, error) {
 }
 
 type wgSingErrorHandler struct {
-	name string
+	name            string
+	lastNetWarnNano *atomic.Int64
 }
 
 var _ E.Handler = (*wgSingErrorHandler)(nil)
 
+func isTransientWireGuardSocketError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
+func allowThrottledNetWarn(lastNano *atomic.Int64) bool {
+	if lastNano == nil {
+		return true
+	}
+	now := time.Now().UnixNano()
+	prev := lastNano.Load()
+	if prev > 0 && now >= prev && time.Duration(now-prev) < wgNetWarnThrottle {
+		return false
+	}
+	return lastNano.CompareAndSwap(prev, now)
+}
+
 func (w wgSingErrorHandler) NewError(ctx context.Context, err error) {
-	if E.IsClosedOrCanceled(err) {
+	if E.IsClosedOrCanceled(err) || errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) {
 		log.SingLogger.Debug(fmt.Sprintf("[WG](%s) connection closed: %s", w.name, err))
+		return
+	}
+	if isTransientWireGuardSocketError(err) {
+		if allowThrottledNetWarn(w.lastNetWarnNano) {
+			log.SingLogger.Warn(fmt.Sprintf("[WG](%s) %s", w.name, err))
+		} else {
+			log.SingLogger.Debug(fmt.Sprintf("[WG](%s) %s", w.name, err))
+		}
 		return
 	}
 	log.SingLogger.Error(fmt.Sprintf("[WG](%s) %s", w.name, err))
@@ -385,7 +425,14 @@ func NewWireGuard(option WireGuardOption) (*WireGuard, error) {
 		}
 	}
 	outbound.runCtx, outbound.runCancel = context.WithCancel(context.Background())
-	outbound.bind = wireguard.NewClientBind(outbound.runCtx, wgSingErrorHandler{outbound.Name()}, singDialer, isConnect, outbound.connectAddr.AddrPort(), reserved)
+	outbound.bind = wireguard.NewClientBind(
+		outbound.runCtx,
+		wgSingErrorHandler{name: outbound.Name(), lastNetWarnNano: &outbound.lastNetWarnNano},
+		singDialer,
+		isConnect,
+		outbound.connectAddr.AddrPort(),
+		reserved,
+	)
 
 	if outbound.bind == nil {
 		return nil, E.New("failed to create wireguard client bind")
@@ -561,7 +608,26 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
 			log.SingLogger.Debug(fmt.Sprintf("[WG](%s) %s", w.option.Name, fmt.Sprintf(format, args...)))
 		},
 		Errorf: func(format string, args ...interface{}) {
-			log.SingLogger.Error(fmt.Sprintf("[WG](%s) %s", w.option.Name, fmt.Sprintf(format, args...)))
+			msg := fmt.Sprintf("[WG](%s) %s", w.option.Name, fmt.Sprintf(format, args...))
+			for _, arg := range args {
+				err, ok := arg.(error)
+				if !ok || err == nil {
+					continue
+				}
+				if E.IsClosedOrCanceled(err) || errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) {
+					log.SingLogger.Debug(msg)
+					return
+				}
+				if isTransientWireGuardSocketError(err) {
+					if allowThrottledNetWarn(&w.lastNetWarnNano) {
+						log.SingLogger.Warn(msg)
+					} else {
+						log.SingLogger.Debug(msg)
+					}
+					return
+				}
+			}
+			log.SingLogger.Error(msg)
 		},
 	}
 	var wgDevice wireguardGoDevice
