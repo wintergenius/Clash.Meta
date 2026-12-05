@@ -120,6 +120,12 @@ func (h *Hysteria2) ResetNetwork() {
 	}
 }
 
+func (h *Hysteria2) OnNetworkLost() {
+	if h.client != nil {
+		_ = h.client.CloseWithError(errors.New("network lost"))
+	}
+}
+
 func (h *Hysteria2) Close() error {
 	if h.client != nil {
 		return h.client.CloseWithError(errors.New("proxy removed"))

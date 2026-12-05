@@ -83,6 +83,18 @@ func (s *SingMux) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
+func (s *SingMux) ResetNetwork() {
+	if r, ok := s.ProxyAdapter.(interface{ ResetNetwork() }); ok {
+		r.ResetNetwork()
+	}
+}
+
+func (s *SingMux) OnNetworkLost() {
+	if h, ok := s.ProxyAdapter.(interface{ OnNetworkLost() }); ok {
+		h.OnNetworkLost()
+	}
+}
+
 // Close implements C.ProxyAdapter
 func (s *SingMux) Close() error {
 	if s.client != nil {

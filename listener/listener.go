@@ -81,6 +81,18 @@ func GetTunConf() LC.Tun {
 	return tunLister.Config()
 }
 
+// TunStatus returns the current active TUN listener instance (if any) and
+// whether it currently observes a usable default physical interface.
+func TunStatus() (instance *sing_tun.Listener, hasDefaultIface bool) {
+	tunMux.Lock()
+	l := tunLister
+	tunMux.Unlock()
+	if l == nil {
+		return nil, false
+	}
+	return l, l.HasDefaultInterface()
+}
+
 func GetTuicConf() LC.TuicServer {
 	if tuicListener == nil {
 		return LC.TuicServer{Enable: false}

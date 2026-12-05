@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -229,10 +230,113 @@ func RuleProviders() map[string]P.RuleProvider {
 // UpdateProxies handle update proxies
 func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
 	configMux.Lock()
+	oldProxies := proxies
+	oldProviders := providers
 	proxies = newProxies
 	providers = newProviders
 	invalidateAllProxies()
 	configMux.Unlock()
+	closeReplacedStatefulOutbounds(oldProxies, oldProviders, newProxies, newProviders)
+}
+
+func isStatefulL3Outbound(t C.AdapterType) bool {
+	switch t {
+	case C.WireGuard, C.Tailscale, C.ZeroTier, C.EasyTier:
+		return true
+	default:
+		return false
+	}
+}
+
+// closeReplacedStatefulOutbounds deterministically closes stateful L3 outbounds
+// (WireGuard, Tailscale, ZeroTier, EasyTier) that were dropped or replaced on
+// reload across both top-level proxies and proxy-providers. Without it, a
+// replaced WireGuard/AmneziaWG device lives until GC and steals the server
+// session from its successor (A31-BUG-4). Stateless proxies are left untouched
+// so autoCloseProxyAdapter drains in-flight streams gracefully.
+func closeReplacedStatefulOutbounds(
+	oldProxies map[string]C.Proxy,
+	oldProviders map[string]P.ProxyProvider,
+	newProxies map[string]C.Proxy,
+	newProviders map[string]P.ProxyProvider,
+) {
+	retained := make(map[C.ProxyAdapter]struct{})
+	markRetained := func(proxy C.Proxy) {
+		if proxy == nil {
+			return
+		}
+		if a := proxy.Adapter(); a != nil {
+			retained[a] = struct{}{}
+		}
+	}
+	for _, proxy := range newProxies {
+		markRetained(proxy)
+	}
+	retainedProviders := make(map[P.ProxyProvider]struct{}, len(newProviders))
+	for _, provider := range newProviders {
+		if provider == nil {
+			continue
+		}
+		retainedProviders[provider] = struct{}{}
+		for _, proxy := range provider.Proxies() {
+			markRetained(proxy)
+		}
+	}
+
+	// Close replaced providers BEFORE reading their final Proxies() snapshot so
+	// any concurrent Fetcher update sees bp.closed == true and closes newly
+	// parsed stateful L3 outbounds instead of installing orphaned WireGuard
+	// devices after reload.
+	closedProviders := make(map[P.ProxyProvider]struct{})
+	for _, provider := range oldProviders {
+		if provider == nil {
+			continue
+		}
+		if _, kept := retainedProviders[provider]; kept {
+			continue
+		}
+		if _, done := closedProviders[provider]; done {
+			continue
+		}
+		closedProviders[provider] = struct{}{}
+		if closer, ok := provider.(io.Closer); ok {
+			if err := closer.Close(); err != nil {
+				log.Warnln("Close replaced proxy provider [%s] failed: %s", provider.Name(), err)
+			}
+		}
+	}
+
+	closed := make(map[C.ProxyAdapter]struct{})
+	closeIfReplaced := func(proxy C.Proxy) {
+		if proxy == nil {
+			return
+		}
+		a := proxy.Adapter()
+		if a == nil || !isStatefulL3Outbound(a.Type()) {
+			return
+		}
+		if _, kept := retained[a]; kept {
+			return
+		}
+		if _, done := closed[a]; done {
+			return
+		}
+		closed[a] = struct{}{}
+		if err := a.Close(); err != nil {
+			log.Warnln("Close replaced stateful outbound [%s] failed: %s", a.Name(), err)
+		}
+	}
+	for _, proxy := range oldProxies {
+		closeIfReplaced(proxy)
+	}
+	for _, provider := range oldProviders {
+		if provider == nil {
+			continue
+		}
+		for _, proxy := range provider.Proxies() {
+			closeIfReplaced(proxy)
+		}
+	}
 }
 
 func UpdateListeners(newListeners map[string]C.InboundListener) {

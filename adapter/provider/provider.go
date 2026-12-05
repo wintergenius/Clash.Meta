@@ -18,6 +18,7 @@ import (
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 
 	"github.com/dlclark/regexp2"
@@ -49,6 +50,7 @@ type baseProvider struct {
 	proxies     []C.Proxy
 	healthCheck *HealthCheck
 	version     uint32
+	closed      bool
 }
 
 func (bp *baseProvider) Name() string {
@@ -100,19 +102,77 @@ func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils
 	bp.healthCheck.registerHealthCheckTask(url, expectedStatus, filter, interval)
 }
 
+func isStatefulL3Outbound(t C.AdapterType) bool {
+	switch t {
+	case C.WireGuard, C.Tailscale, C.ZeroTier, C.EasyTier:
+		return true
+	default:
+		return false
+	}
+}
+
+func closeReplacedProviderStatefulOutbounds(oldProxies, newProxies []C.Proxy) {
+	if len(oldProxies) == 0 {
+		return
+	}
+	retained := make(map[C.ProxyAdapter]struct{}, len(newProxies))
+	for _, proxy := range newProxies {
+		if proxy == nil {
+			continue
+		}
+		if a := proxy.Adapter(); a != nil {
+			retained[a] = struct{}{}
+		}
+	}
+	closed := make(map[C.ProxyAdapter]struct{})
+	for _, proxy := range oldProxies {
+		if proxy == nil {
+			continue
+		}
+		a := proxy.Adapter()
+		if a == nil || !isStatefulL3Outbound(a.Type()) {
+			continue
+		}
+		if _, kept := retained[a]; kept {
+			continue
+		}
+		if _, done := closed[a]; done {
+			continue
+		}
+		closed[a] = struct{}{}
+		if err := a.Close(); err != nil {
+			log.Warnln("Close replaced provider stateful outbound [%s] failed: %s", a.Name(), err)
+		}
+	}
+}
+
 func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 	bp.mutex.Lock()
-	defer bp.mutex.Unlock()
+	if bp.closed {
+		bp.mutex.Unlock()
+		closeReplacedProviderStatefulOutbounds(proxies, nil)
+		return
+	}
+	old := bp.proxies
 	bp.proxies = proxies
 	bp.version += 1
 	bp.healthCheck.setProxies(proxies)
-	if bp.healthCheck.auto() {
+	auto := bp.healthCheck.auto()
+	bp.mutex.Unlock()
+	closeReplacedProviderStatefulOutbounds(old, proxies)
+	if auto {
 		go bp.healthCheck.check()
 	}
 }
 
 func (bp *baseProvider) Close() error {
-	bp.healthCheck.close()
+	bp.mutex.Lock()
+	bp.closed = true
+	hc := bp.healthCheck
+	bp.mutex.Unlock()
+	if hc != nil {
+		hc.close()
+	}
 	return nil
 }
 
@@ -178,7 +238,10 @@ func (pp *proxySetProvider) closeAllConnections() {
 
 func (pp *proxySetProvider) Close() error {
 	_ = pp.baseProvider.Close()
-	return pp.Fetcher.Close()
+	if pp.Fetcher != nil {
+		return pp.Fetcher.Close()
+	}
+	return nil
 }
 
 func NewProxySetProvider(name string, interval time.Duration, payload []map[string]any, parser resource.Parser[[]C.Proxy], vehicle P.Vehicle, hc *HealthCheck) (*ProxySetProvider, error) {

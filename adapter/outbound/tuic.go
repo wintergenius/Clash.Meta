@@ -70,7 +70,15 @@ type TuicOption struct {
 }
 
 func (t *Tuic) ResetNetwork() {
-	t.client.ResetNetwork()
+	if t.client != nil {
+		t.client.ResetNetwork()
+	}
+}
+
+func (t *Tuic) OnNetworkLost() {
+	if t.client != nil {
+		t.client.ResetNetwork()
+	}
 }
 
 // DialContext implements C.ProxyAdapter

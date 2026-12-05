@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
@@ -22,6 +23,7 @@ import (
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/sing"
 	"github.com/metacubex/mihomo/log"
+	mTunnel "github.com/metacubex/mihomo/tunnel"
 	"golang.org/x/exp/constraints"
 
 	tun "github.com/metacubex/sing-tun"
@@ -30,6 +32,7 @@ import (
 	E "github.com/metacubex/sing/common/exceptions"
 	F "github.com/metacubex/sing/common/format"
 	"github.com/metacubex/sing/common/ranges"
+	"github.com/metacubex/sing/common/x/list"
 
 	"go4.org/netipx"
 	"golang.org/x/exp/maps"
@@ -40,20 +43,24 @@ var InterfaceName = "Meta"
 var EnforceBindInterface = false
 
 type Listener struct {
-	closed  bool
-	options LC.Tun
-	handler *ListenerHandler
-	tunName string
-	addrStr string
+	closed    atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
+	options   LC.Tun
+	handler   *ListenerHandler
+	tunName   string
+	addrStr   string
 
 	tunIf    tun.Tun
 	tunStack tun.Stack
 
-	networkUpdateMonitor    tun.NetworkUpdateMonitor
-	defaultInterfaceMonitor tun.DefaultInterfaceMonitor
-	packageManager          tun.PackageManager
-	autoRedirect            tun.AutoRedirect
-	autoRedirectOutputMark  int32
+	networkUpdateMonitor     tun.NetworkUpdateMonitor
+	defaultInterfaceMonitor  tun.DefaultInterfaceMonitor
+	defaultInterfaceCallback *list.Element[tun.DefaultInterfaceUpdateCallback]
+	callbackMu               sync.Mutex
+	packageManager           tun.PackageManager
+	autoRedirect             tun.AutoRedirect
+	autoRedirectOutputMark   int32
 
 	cDialerInterfaceFinder dialer.InterfaceFinder
 
@@ -324,7 +331,6 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		DisableICMPForwarding: options.DisableICMPForwarding,
 	}
 	l = &Listener{
-		closed:  false,
 		options: options,
 		handler: handler,
 		tunName: tunName,
@@ -363,30 +369,9 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			return
 		}
 		l.defaultInterfaceMonitor = defaultInterfaceMonitor
-		defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, event int) {
-			if defaultInterface != nil {
-				log.Warnln("[TUN] default interface changed by monitor, => %s", defaultInterface.Name)
-			} else {
-				log.Errorln("[TUN] default interface lost by monitor")
-			}
-			iface.FlushCache()
-			resolver.ResetConnection() // reset resolver's connection after default interface changed
-		})
-		err = defaultInterfaceMonitor.Start()
+		err = startDefaultInterfaceMonitor(l, defaultInterfaceMonitor, options.AutoDetectInterface, tunName)
 		if err != nil {
-			err = E.Cause(err, "start DefaultInterfaceMonitor")
 			return
-		}
-
-		if options.AutoDetectInterface {
-			l.cDialerInterfaceFinder = &cDialerInterfaceFinder{
-				tunName:                 tunName,
-				defaultInterfaceMonitor: defaultInterfaceMonitor,
-			}
-			if !dialer.DefaultInterfaceFinder.CompareAndSwap(nil, l.cDialerInterfaceFinder) {
-				err = E.New("not allowed two tun listener using auto-detect-interface")
-				return
-			}
 		}
 	}
 
@@ -668,24 +653,103 @@ func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []
 	return uidRanges, nil
 }
 
+func startDefaultInterfaceMonitor(
+	l *Listener,
+	defaultInterfaceMonitor tun.DefaultInterfaceMonitor,
+	autoDetectInterface bool,
+	tunName string,
+) error {
+	l.defaultInterfaceMonitor = defaultInterfaceMonitor
+	// Start the monitor BEFORE registering callbacks so its synchronous initial
+	// checkUpdate() populates DefaultInterface() without firing ResetOutboundsNetwork()
+	// while dialer.DefaultInterfaceFinder is still nil (which would open unbound
+	// WireGuard UDP sockets that loop into TUN once auto-route installs 0.0.0.0/0).
+	if err := defaultInterfaceMonitor.Start(); err != nil {
+		return E.Cause(err, "start DefaultInterfaceMonitor")
+	}
+
+	if autoDetectInterface {
+		l.cDialerInterfaceFinder = &cDialerInterfaceFinder{
+			tunName:                 tunName,
+			defaultInterfaceMonitor: defaultInterfaceMonitor,
+		}
+		if !dialer.DefaultInterfaceFinder.CompareAndSwap(nil, l.cDialerInterfaceFinder) {
+			return E.New("not allowed two tun listener using auto-detect-interface")
+		}
+	}
+
+	l.defaultInterfaceCallback = defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, event int) {
+		l.callbackMu.Lock()
+		defer l.callbackMu.Unlock()
+		if l.closed.Load() {
+			return
+		}
+		if defaultInterface != nil {
+			log.Warnln("[TUN] default interface changed by monitor, => %s", defaultInterface.Name)
+		} else {
+			log.Errorln("[TUN] default interface lost by monitor")
+		}
+		iface.FlushCache()
+		resolver.ResetConnection() // reset resolver's connection after default interface changed
+		if defaultInterface != nil {
+			mTunnel.ResetOutboundsNetwork()
+		} else {
+			mTunnel.NotifyOutboundsNetworkLost()
+		}
+	})
+	return nil
+}
+
+// HasDefaultInterface reports whether this live TUN listener currently observes
+// a usable default physical interface (false when closed or started offline).
+func (l *Listener) HasDefaultInterface() bool {
+	if l == nil || l.closed.Load() {
+		return false
+	}
+	if l.defaultInterfaceMonitor == nil {
+		return true
+	}
+	return l.defaultInterfaceMonitor.DefaultInterface() != nil
+}
+
 func (l *Listener) Close() error {
-	l.closed = true
-	resolver.RemoveSystemDnsBlacklist(l.dnsServerIp...)
-	if l.autoRedirectOutputMark != 0 {
-		dialer.DefaultRoutingMark.CompareAndSwap(l.autoRedirectOutputMark, 0)
-	}
-	if l.cDialerInterfaceFinder != nil {
-		dialer.DefaultInterfaceFinder.CompareAndSwap(l.cDialerInterfaceFinder, nil)
-	}
-	return common.Close(
-		l.ruleUpdateCallbackCloser,
-		l.tunStack,
-		l.tunIf,
-		l.autoRedirect,
-		l.defaultInterfaceMonitor,
-		l.networkUpdateMonitor,
-		l.packageManager,
-	)
+	l.closed.Store(true)
+	l.closeOnce.Do(func() {
+		if l.defaultInterfaceMonitor != nil && l.defaultInterfaceCallback != nil {
+			l.defaultInterfaceMonitor.UnregisterCallback(l.defaultInterfaceCallback)
+			l.defaultInterfaceCallback = nil
+		}
+		// Close monitors BEFORE draining callbackMu and tearing down tunIf/tunStack
+		// so no new OS notifications can queue callbacks or arm a dead 1s timer.
+		monitorErr := common.Close(
+			l.ruleUpdateCallbackCloser,
+			l.defaultInterfaceMonitor,
+			l.networkUpdateMonitor,
+		)
+		// Drain any already-in-flight callback BEFORE clearing DefaultInterfaceFinder
+		// and returning so a concurrent Stop/ReCreateTun cannot race with an active
+		// ResetOutboundsNetwork()/NotifyOutboundsNetworkLost() callback.
+		l.callbackMu.Lock()
+		l.callbackMu.Unlock()
+
+		resolver.RemoveSystemDnsBlacklist(l.dnsServerIp...)
+		if l.autoRedirectOutputMark != 0 {
+			dialer.DefaultRoutingMark.CompareAndSwap(l.autoRedirectOutputMark, 0)
+		}
+		if l.cDialerInterfaceFinder != nil {
+			dialer.DefaultInterfaceFinder.CompareAndSwap(l.cDialerInterfaceFinder, nil)
+		}
+		l.closeErr = E.Errors(
+			monitorErr,
+			common.Close(
+				l.tunStack,
+				l.tunIf,
+				l.autoRedirect,
+				l.packageManager,
+			),
+		)
+	})
+	return l.closeErr
 }
 
 func (l *Listener) Config() LC.Tun {

@@ -3,6 +3,7 @@ package tunnel
 import (
 	"sync"
 
+	"github.com/metacubex/mihomo/component/iface"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/tunnel/statistic"
@@ -132,4 +133,100 @@ func notifyDialFailure(metadata *C.Metadata, rule C.Rule, proxy C.Proxy, err err
 	if DefaultDialFailureNotify != nil {
 		DefaultDialFailureNotify(metadata, rule, proxy, err)
 	}
+}
+
+type networkResetter interface {
+	ResetNetwork()
+}
+
+type networkLostHandler interface {
+	OnNetworkLost()
+}
+
+const maxOutboundResetConcurrency = 8
+
+func collectOutboundAdapters[T any]() []T {
+	visited := make(map[C.ProxyAdapter]struct{})
+	var targets []T
+	visit := func(proxy C.Proxy) {
+		if proxy == nil {
+			return
+		}
+		adapter := proxy.Adapter()
+		if adapter == nil {
+			return
+		}
+		target, ok := adapter.(T)
+		if !ok {
+			return
+		}
+		if _, seen := visited[adapter]; seen {
+			return
+		}
+		visited[adapter] = struct{}{}
+		targets = append(targets, target)
+	}
+
+	for _, proxy := range AllProxies() {
+		visit(proxy)
+	}
+	for _, provider := range ProvidersSnapshot() {
+		if provider == nil {
+			continue
+		}
+		for _, proxy := range provider.Proxies() {
+			visit(proxy)
+		}
+	}
+	return targets
+}
+
+func runOutboundFanout[T any](targets []T, fn func(T)) {
+	switch len(targets) {
+	case 0:
+		return
+	case 1:
+		fn(targets[0])
+		return
+	}
+	limit := len(targets)
+	if limit > maxOutboundResetConcurrency {
+		limit = maxOutboundResetConcurrency
+	}
+	sem := make(chan struct{}, limit)
+	var wg sync.WaitGroup
+	for _, target := range targets {
+		t := target
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			fn(t)
+		}()
+	}
+	wg.Wait()
+}
+
+// ResetOutboundsNetwork flushes the cached interface table and notifies every
+// unique outbound adapter (across both top-level proxies and proxy-providers)
+// that the underlying host network changed.
+func ResetOutboundsNetwork() {
+	iface.FlushCache()
+	targets := collectOutboundAdapters[networkResetter]()
+	runOutboundFanout(targets, func(target networkResetter) {
+		target.ResetNetwork()
+	})
+}
+
+// NotifyOutboundsNetworkLost notifies every unique outbound adapter (across
+// both top-level proxies and proxy-providers) that the host has lost network
+// connectivity so stateful transports can close sockets and idle at 0 Hz.
+func NotifyOutboundsNetworkLost() {
+	targets := collectOutboundAdapters[networkLostHandler]()
+	runOutboundFanout(targets, func(target networkLostHandler) {
+		target.OnNetworkLost()
+	})
 }
