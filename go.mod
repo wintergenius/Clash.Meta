@@ -149,3 +149,12 @@ require (
 
 // for https://github.com/golang/protobuf/issues/1704
 replace google.golang.org/protobuf => github.com/metacubex/protobuf-go v0.0.0-20260306035419-7ceee0674686
+
+// GhostHop backports (Decision A4): Android 512 KiB low-memory bounds,
+// amneziawg-go v3.1.20261116 bugfixes, and google/gvisor#9778 TCP RACK fixes
+replace (
+	github.com/metacubex/amneziawg-go => github.com/wintergenius/amneziawg-go v0.0.0-20261205235354-31e4c13cdfde
+	github.com/metacubex/gvisor => github.com/wintergenius/gvisor v0.0.0-20261206193257-787a4cc42e6b
+	github.com/metacubex/mipstack => github.com/wintergenius/mipstack v0.0.0-20261205142029-53cded479a59
+	github.com/metacubex/sing-wireguard => github.com/wintergenius/sing-wireguard v0.0.0-20261205142005-e3104b89a9ad
+)

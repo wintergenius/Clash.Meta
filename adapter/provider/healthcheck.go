@@ -44,7 +44,9 @@ type HealthCheck struct {
 
 func (hc *HealthCheck) process() {
 	ticker := time.NewTicker(hc.interval)
-	go hc.check()
+	if !hc.lazy {
+		go hc.check()
+	}
 	for {
 		select {
 		case <-ticker.C:
