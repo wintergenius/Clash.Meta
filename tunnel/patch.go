@@ -123,49 +123,110 @@ func ResolveRoute(metadata *C.Metadata) (C.Proxy, error) {
 	return proxy, err
 }
 
-type rebindableAdapter interface {
-	Rebind()
+// DialFailureNotify hears of a connection the tunnel gave up dialing, after
+// its last retry. The connection never reaches the statistic Manager.
+type DialFailureNotify func(metadata *C.Metadata, rule C.Rule, proxy C.Proxy, err error)
+
+var DefaultDialFailureNotify DialFailureNotify
+
+func notifyDialFailure(metadata *C.Metadata, rule C.Rule, proxy C.Proxy, err error) {
+	if DefaultDialFailureNotify != nil {
+		DefaultDialFailureNotify(metadata, rule, proxy, err)
+	}
 }
 
-// ResetWireGuardBinds flushes the interface cache and rebinds every
-// initialized WireGuard/AmneziaWG outbound across direct proxies and proxy
-// providers, deduplicating shared adapter instances.
-func ResetWireGuardBinds() {
-	iface.FlushCache()
+type networkResetter interface {
+	ResetNetwork()
+}
 
-	configMux.RLock()
-	seen := make(map[C.ProxyAdapter]struct{})
-	var targets []rebindableAdapter
-	collect := func(p C.Proxy) {
-		if p == nil {
+type networkLostHandler interface {
+	OnNetworkLost()
+}
+
+const maxOutboundResetConcurrency = 8
+
+func collectOutboundAdapters[T any]() []T {
+	visited := make(map[C.ProxyAdapter]struct{})
+	var targets []T
+	visit := func(proxy C.Proxy) {
+		if proxy == nil {
 			return
 		}
-		inner := p.Adapter()
-		if inner == nil {
+		adapter := proxy.Adapter()
+		if adapter == nil {
 			return
 		}
-		if _, exists := seen[inner]; exists {
+		target, ok := adapter.(T)
+		if !ok {
 			return
 		}
-		seen[inner] = struct{}{}
-		if rebinder, ok := inner.(rebindableAdapter); ok {
-			targets = append(targets, rebinder)
+		if _, seen := visited[adapter]; seen {
+			return
 		}
+		visited[adapter] = struct{}{}
+		targets = append(targets, target)
 	}
-	for _, p := range proxies {
-		collect(p)
+
+	for _, proxy := range AllProxies() {
+		visit(proxy)
 	}
-	for _, prov := range providers {
-		if prov == nil {
+	for _, provider := range ProvidersSnapshot() {
+		if provider == nil {
 			continue
 		}
-		for _, p := range prov.Proxies() {
-			collect(p)
+		for _, proxy := range provider.Proxies() {
+			visit(proxy)
 		}
 	}
-	configMux.RUnlock()
+	return targets
+}
 
-	for _, target := range targets {
-		target.Rebind()
+func runOutboundFanout[T any](targets []T, fn func(T)) {
+	switch len(targets) {
+	case 0:
+		return
+	case 1:
+		fn(targets[0])
+		return
 	}
+	limit := len(targets)
+	if limit > maxOutboundResetConcurrency {
+		limit = maxOutboundResetConcurrency
+	}
+	sem := make(chan struct{}, limit)
+	var wg sync.WaitGroup
+	for _, target := range targets {
+		t := target
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			fn(t)
+		}()
+	}
+	wg.Wait()
+}
+
+// ResetOutboundsNetwork flushes the cached interface table and notifies every
+// unique outbound adapter (across both top-level proxies and proxy-providers)
+// that the underlying host network changed.
+func ResetOutboundsNetwork() {
+	iface.FlushCache()
+	targets := collectOutboundAdapters[networkResetter]()
+	runOutboundFanout(targets, func(target networkResetter) {
+		target.ResetNetwork()
+	})
+}
+
+// NotifyOutboundsNetworkLost notifies every unique outbound adapter (across
+// both top-level proxies and proxy-providers) that the host has lost network
+// connectivity so stateful transports can close sockets and idle at 0 Hz.
+func NotifyOutboundsNetworkLost() {
+	targets := collectOutboundAdapters[networkLostHandler]()
+	runOutboundFanout(targets, func(target networkLostHandler) {
+		target.OnNetworkLost()
+	})
 }

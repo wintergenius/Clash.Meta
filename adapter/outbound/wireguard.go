@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	amneziav3 "github.com/metacubex/amneziawg-go/device"
 	amnezia "github.com/metacubex/amneziawg-go/device_v1"
 	"github.com/metacubex/mipstack"
+	randv2 "github.com/metacubex/randv2"
 	wireguard "github.com/metacubex/sing-wireguard"
 	"github.com/metacubex/wireguard-go/device"
 	"github.com/metacubex/wireguard-go/tun"
@@ -40,26 +42,31 @@ const (
 	ipStackGVisor = "gvisor"
 	ipStackMips   = "mips"
 
-	// Active window within which an AmneziaWG outbound forces a fresh CPS
-	// (I1..I5 + junk) handshake on network roam instead of sending a bare
-	// transport keepalive that stateful DPI drops on a new CGNAT 5-tuple.
-	wgActiveRoamWindow = 3 * time.Minute
 	// Covers both tai64n.Now() 16.777ms quantization and server-side 20ms
-	// HandshakeInitationRate anti-flood when two network monitors coalesce.
+	// HandshakeInitiationRate anti-flood when re-initiating an active AWG session.
 	wgMinRebindHandshakeGap = 30 * time.Millisecond
 	wgNetWarnThrottle       = 2 * time.Second
+
+	// Bounded mipstack socket defaults for low-memory builds and iOS.
+	// 512 KiB max preserves Android WAN BDP (and 0%-drop 40 Mbps QUIC bursts)
+	// while preventing multi-MiB per-flow queue growth.
+	lowMemoryIPStackTCPBuffer    = 32 << 10
+	lowMemoryIPStackTCPMaxBuffer = 512 << 10
+	lowMemoryIPStackUDPBuffer    = 512 << 10
 )
 
 type wireguardGoDevice interface {
 	Close()
 	Up() error
+	Down() error
 	IpcSet(uapiConf string) error
 	BindUpdate() error
 	SendKeepalivesToPeersWithCurrentKeypair()
 }
 
-type roamingHandshakeDevice interface {
-	ReinitiatePeerHandshake(hexPublicKey string) error
+type roamingAwgDevice interface {
+	ExpirePeerKeypairs(hexPublicKey string) error
+	SendPeerHandshakeInitiation(hexPublicKey string) error
 }
 
 type WireGuard struct {
@@ -70,18 +77,19 @@ type WireGuard struct {
 	tunDevice  wireguardDevice
 	resolver   resolver.Resolver
 
-	runCtx              context.Context
-	runCancel           context.CancelFunc
-	deviceMutex         sync.Mutex
-	initOk              atomic.Bool
-	initMutex           sync.Mutex
-	initErr             error
-	option              WireGuardOption
-	connectAddr         M.Socksaddr
-	localPrefixes       []netip.Prefix
-	lastActiveNano      atomic.Int64
-	lastNetWarnNano     atomic.Int64
-	lastRebindHandshake time.Time
+	runCtx          context.Context
+	runCancel       context.CancelFunc
+	rebindMu        sync.Mutex
+	deviceMutex     sync.Mutex
+	initOk          atomic.Bool
+	bindClosed      atomic.Bool
+	activeConns     atomic.Int32
+	initMutex       sync.Mutex
+	initErr         error
+	option          WireGuardOption
+	connectAddr     M.Socksaddr
+	localPrefixes   []netip.Prefix
+	lastNetWarnNano atomic.Int64
 
 	serverAddrMap   map[M.Socksaddr]netip.AddrPort
 	serverAddrTime  atomic.TypedValue[time.Time]
@@ -211,6 +219,35 @@ type ipStack interface {
 	Close() error
 }
 
+func newMipstackConfig(option IPStackOption, localAddresses []netip.Prefix, mtu uint32, lowMemory bool) mipstack.Config {
+	cfg := mipstack.Config{
+		LocalAddresses: localAddresses,
+		MTU:            mtu,
+		TCP: mipstack.TCPSocketDefaults{
+			CongestionControl: option.CongestionController,
+			// Align with sing-wireguard: enable keepalive with 15-second
+			// idle/interval timing and gVisor's default probe count.
+			KeepAlive: true,
+			KeepAliveConfig: mipstack.KeepAliveConfig{
+				Idle: 15 * time.Second, Interval: 15 * time.Second, Count: 9,
+			},
+		},
+		IP: mipstack.IPSocketDefaults{
+			// Align with sing-wireguard: fellow its IP socket semantics
+			IPHeaderIncludedOnRead:  true,
+			IPHeaderIncludedOnWrite: true,
+		},
+	}
+	if lowMemory {
+		cfg.TCP.ReceiveBuffer = lowMemoryIPStackTCPBuffer
+		cfg.TCP.MaximumReceiveBuffer = lowMemoryIPStackTCPMaxBuffer
+		cfg.TCP.SendBuffer = lowMemoryIPStackTCPBuffer
+		cfg.TCP.MaximumSendBuffer = lowMemoryIPStackTCPMaxBuffer
+		cfg.UDP.ReceiveBuffer = lowMemoryIPStackUDPBuffer
+	}
+	return cfg
+}
+
 // newIPStack constructs the selected userspace IP stack.
 func newIPStack(option IPStackOption, localAddresses []netip.Prefix, mtu uint32) (ipStack, error) {
 	mode := option.Mode
@@ -221,24 +258,7 @@ func newIPStack(option IPStackOption, localAddresses []netip.Prefix, mtu uint32)
 	case ipStackGVisor:
 		return wireguard.NewStackDevice(localAddresses, mtu)
 	case ipStackMips:
-		return mipstack.New(mipstack.Config{
-			LocalAddresses: localAddresses,
-			MTU:            mtu,
-			TCP: mipstack.TCPSocketDefaults{
-				CongestionControl: option.CongestionController,
-				// Align with sing-wireguard: enable keepalive with 15-second
-				// idle/interval timing and gVisor's default probe count.
-				KeepAlive: true,
-				KeepAliveConfig: mipstack.KeepAliveConfig{
-					Idle: 15 * time.Second, Interval: 15 * time.Second, Count: 9,
-				},
-			},
-			IP: mipstack.IPSocketDefaults{
-				// Align with sing-wireguard: fellow its IP socket semantics
-				IPHeaderIncludedOnRead:  true,
-				IPHeaderIncludedOnWrite: true,
-			},
-		})
+		return mipstack.New(newMipstackConfig(option, localAddresses, mtu, features.WithLowMemory || runtime.GOOS == "ios"))
 	default:
 		return nil, errors.New("invalid IP stack mode")
 	}
@@ -365,17 +385,51 @@ func (w wgSingErrorHandler) NewError(ctx context.Context, err error) {
 	log.SingLogger.Error(fmt.Sprintf("[WG](%s) %s", w.name, err))
 }
 
-// wgBindDialer throttles ClientBind reconnect attempts from the very first
-// failure (preventing sing-wireguard's unthrottled receive() spin loop), resets
-// immediately on Rebind() so newly available routes never pay stale backoff,
-// and wraps canceled bind contexts with net.ErrClosed so amneziawg-go exits its
-// receive loop cleanly without a 333ms deathSpiral sleep.
+var wgBindBackoffSchedule = [...]time.Duration{
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	1 * time.Second,
+	2 * time.Second,
+	5 * time.Second,
+}
+
+func wgBindBackoffBase(errs int32) time.Duration {
+	if errs <= 0 {
+		return 0
+	}
+	idx := int(errs - 1)
+	if idx >= len(wgBindBackoffSchedule) {
+		idx = len(wgBindBackoffSchedule) - 1
+	}
+	return wgBindBackoffSchedule[idx]
+}
+
+// applyBackoffJitter applies +/-20% uniform jitter around base.
+func applyBackoffJitter(base time.Duration, randInt64N func(n int64) int64) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	span := base / 5
+	if span <= 0 {
+		return base
+	}
+	offset := time.Duration(randInt64N(int64(2*span+1))) - span
+	return base + offset
+}
+
+// wgBindDialer applies exponential backoff (100ms -> 250ms -> 500ms -> 1s -> 2s -> 5s
+// with +/-20% jitter) to ClientBind reconnect attempts so transient offline/Doze
+// EPERM failures do not spin at high frequency, wakes immediately via Reset() on
+// ResetNetwork()/ensureBindOpen(), and wraps canceled contexts with net.ErrClosed
+// so amneziawg-go exits RoutineReceiveIncoming cleanly.
 type wgBindDialer struct {
 	C.Dialer
 	runCtx   context.Context
 	errCount atomic.Int32
 	mu       sync.Mutex
 	resetCh  chan struct{}
+	delayFn  func(errs int32) time.Duration
 }
 
 func newWGBindDialer(d C.Dialer, runCtx context.Context) *wgBindDialer {
@@ -383,6 +437,9 @@ func newWGBindDialer(d C.Dialer, runCtx context.Context) *wgBindDialer {
 		Dialer:  d,
 		runCtx:  runCtx,
 		resetCh: make(chan struct{}),
+		delayFn: func(errs int32) time.Duration {
+			return applyBackoffJitter(wgBindBackoffBase(errs), randv2.Int64N)
+		},
 	}
 }
 
@@ -390,25 +447,37 @@ func (d *wgBindDialer) Reset() {
 	if d == nil {
 		return
 	}
-	d.errCount.Store(0)
 	d.mu.Lock()
+	d.errCount.Store(0)
 	close(d.resetCh)
 	d.resetCh = make(chan struct{})
 	d.mu.Unlock()
 }
 
 func (d *wgBindDialer) waitBeforeRetry(ctx context.Context) error {
-	errs := d.errCount.Load()
-	if errs <= 0 {
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w: %w", net.ErrClosed, ctx.Err())
+	}
+	if d.errCount.Load() <= 0 {
 		return nil
 	}
 	d.mu.Lock()
+	errs := d.errCount.Load()
+	if errs <= 0 {
+		d.mu.Unlock()
+		return nil
+	}
 	resetCh := d.resetCh
 	d.mu.Unlock()
 
-	delay := 100 * time.Millisecond
-	if errs >= 2 {
-		delay = 250 * time.Millisecond
+	var delay time.Duration
+	if d.delayFn != nil {
+		delay = d.delayFn(errs)
+	} else {
+		delay = applyBackoffJitter(wgBindBackoffBase(errs), randv2.Int64N)
+	}
+	if delay <= 0 {
+		return nil
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -464,6 +533,68 @@ func (d *wgBindDialer) ListenPacket(ctx context.Context, network, address string
 	}
 	d.errCount.Store(0)
 	return pc, nil
+}
+
+type wgTrackedConn struct {
+	C.Conn
+	closed  atomic.Bool
+	onClose func()
+}
+
+func (c *wgTrackedConn) Close() error {
+	if c.closed.CompareAndSwap(false, true) {
+		c.onClose()
+	}
+	return c.Conn.Close()
+}
+
+func (c *wgTrackedConn) Upstream() any {
+	return c.Conn
+}
+
+func (c *wgTrackedConn) WriterReplaceable() bool {
+	return true
+}
+
+func (c *wgTrackedConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *wgTrackedConn) AddRef(ref any) {
+	if r, ok := c.Conn.(AddRef); ok {
+		r.AddRef(ref)
+	}
+}
+
+type wgTrackedPacketConn struct {
+	C.PacketConn
+	closed  atomic.Bool
+	onClose func()
+}
+
+func (c *wgTrackedPacketConn) Close() error {
+	if c.closed.CompareAndSwap(false, true) {
+		c.onClose()
+	}
+	return c.PacketConn.Close()
+}
+
+func (c *wgTrackedPacketConn) Upstream() any {
+	return c.PacketConn
+}
+
+func (c *wgTrackedPacketConn) WriterReplaceable() bool {
+	return true
+}
+
+func (c *wgTrackedPacketConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *wgTrackedPacketConn) AddRef(ref any) {
+	if r, ok := c.PacketConn.(AddRef); ok {
+		r.AddRef(ref)
+	}
 }
 
 type wgNetDialer struct {
@@ -773,9 +904,15 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
 	}
 	w.serverAddrTime.Store(time.Now())
 
-	err = tunDevice.Start()
+	// Bring wgDevice up synchronously instead of queueing an asynchronous
+	// tun.EventUp via tunDevice.Start() (both ipStackWireguardDevice.Start and
+	// sing-wireguard's StackDevice.Start only push EventUp). This guarantees
+	// wgDevice is already deviceStateUp before w.initOk.Store(true), closing the
+	// startup race where OnNetworkLost() runs before RoutineTUNEventReader
+	// processes EventUp and leaves the device Up while bindClosed == true.
+	err = wgDevice.Up()
 	if err != nil {
-		w.initErr = err
+		w.initErr = E.Cause(err, "bring wireguard device up")
 		return w.initErr
 	}
 
@@ -786,7 +923,6 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
 		return err
 	}
 	w.device, w.tunDevice = wgDevice, tunDevice
-	w.lastActiveNano.Store(time.Now().UnixNano())
 	w.initOk.Store(true)
 	return nil
 }
@@ -989,6 +1125,33 @@ func (w *WireGuard) genIpcConf(ctx context.Context, updateOnly bool) (string, er
 	return ipcConf, nil
 }
 
+// Close implements C.ProxyAdapter
+func (w *WireGuard) Close() error {
+	if w.runCancel != nil {
+		w.runCancel()
+	}
+	w.bindDialer.Reset()
+	w.deviceMutex.Lock()
+	wgDevice := w.device
+	w.deviceMutex.Unlock()
+	if wgDevice != nil {
+		wgDevice.Close()
+	}
+	return nil
+}
+
+func (w *WireGuard) isClosed() bool {
+	return w.runCtx != nil && w.runCtx.Err() != nil
+}
+
+func (w *WireGuard) hasAwgCps() bool {
+	opt := w.option.AmneziaWGOption
+	if opt == nil {
+		return false
+	}
+	return opt.JC > 0 || opt.I1 != "" || opt.I2 != "" || opt.I3 != "" || opt.I4 != "" || opt.I5 != ""
+}
+
 func (w *WireGuard) peerPublicKeysHex() []string {
 	if len(w.option.Peers) > 0 {
 		keys := make([]string, 0, len(w.option.Peers))
@@ -1005,123 +1168,305 @@ func (w *WireGuard) peerPublicKeysHex() []string {
 	return nil
 }
 
-func (w *WireGuard) isRecentlyActive(now time.Time) bool {
-	last := w.lastActiveNano.Load()
-	return last > 0 && now.Sub(time.Unix(0, last)) <= wgActiveRoamWindow
-}
-
-func reinitiateAmneziaPeer(wgDev wireguardGoDevice, hexPublicKey string) error {
+func (w *WireGuard) expireAwgKeypairs(wgDev wireguardGoDevice) {
+	keys := w.peerPublicKeysHex()
+	if len(keys) == 0 {
+		return
+	}
 	switch dev := wgDev.(type) {
-	case roamingHandshakeDevice:
-		return dev.ReinitiatePeerHandshake(hexPublicKey)
+	case roamingAwgDevice:
+		for _, hexKey := range keys {
+			_ = dev.ExpirePeerKeypairs(hexKey)
+		}
 	case *amneziav3.Device:
-		var pk amneziav3.NoisePublicKey
-		if err := pk.FromHex(hexPublicKey); err != nil {
-			return err
+		for _, hexKey := range keys {
+			var pk amneziav3.NoisePublicKey
+			if err := pk.FromHex(hexKey); err != nil {
+				continue
+			}
+			if peer := dev.LookupPeer(pk); peer != nil {
+				peer.ExpireCurrentKeypairs()
+			}
 		}
-		peer := dev.LookupPeer(pk)
-		if peer == nil {
-			return nil
-		}
-		peer.ExpireCurrentKeypairs()
-		if err := peer.SendHandshakeInitiation(false); err != nil {
-			// Reset lastSentHandshake so the very first outbound packet once the
-			// route settles triggers a fresh initiation without a 5s cooldown.
-			peer.ExpireCurrentKeypairs()
-			return err
-		}
-		return nil
 	case *amnezia.Device:
-		var pk amnezia.NoisePublicKey
-		if err := pk.FromHex(hexPublicKey); err != nil {
-			return err
+		for _, hexKey := range keys {
+			var pk amnezia.NoisePublicKey
+			if err := pk.FromHex(hexKey); err != nil {
+				continue
+			}
+			if peer := dev.LookupPeer(pk); peer != nil {
+				peer.ExpireCurrentKeypairs()
+			}
 		}
-		peer := dev.LookupPeer(pk)
-		if peer == nil {
-			return nil
-		}
-		peer.ExpireCurrentKeypairs()
-		if err := peer.SendHandshakeInitiation(false); err != nil {
-			peer.ExpireCurrentKeypairs()
-			return err
-		}
-		return nil
-	default:
-		return nil
 	}
 }
 
-// Rebind recreates the underlying ClientBind UDP sockets on the current
-// outbound network (and runs VpnService.protect on Android when TUN is up).
-// For recently active AmneziaWG outbounds it forces a fresh CPS (I1..I5 + junk)
-// handshake so stateful carrier DPI on a new CGNAT 5-tuple does not drop bare
-// transport keepalives for 15 seconds. Standard WireGuard and idle outbounds
-// keep the lightweight keepalive path.
-func (w *WireGuard) Rebind() {
-	if !w.initOk.Load() || (w.runCtx != nil && w.runCtx.Err() != nil) {
+func (w *WireGuard) initiateHandshakesWithRollback(wgDev wireguardGoDevice) {
+	keys := w.peerPublicKeysHex()
+	if len(keys) == 0 {
 		return
 	}
-	w.deviceMutex.Lock()
-	defer w.deviceMutex.Unlock()
-	if !w.initOk.Load() || (w.runCtx != nil && w.runCtx.Err() != nil) || w.device == nil {
-		return
-	}
-	w.bindDialer.Reset()
-	if err := w.device.Up(); err != nil {
-		log.Warnln("[WG](%s) Rebind device up failed: %s", w.Name(), err)
-		return
-	}
-	if err := w.device.BindUpdate(); err != nil {
-		log.Warnln("[WG](%s) Rebind failed: %s", w.Name(), err)
-		return
-	}
-	w.bindDialer.Reset()
-
-	now := time.Now()
-	if w.option.AmneziaWGOption != nil && w.isRecentlyActive(now) {
-		keys := w.peerPublicKeysHex()
-		if len(keys) > 0 {
-			if !w.lastRebindHandshake.IsZero() {
-				if gap := wgMinRebindHandshakeGap - now.Sub(w.lastRebindHandshake); gap > 0 {
-					timer := time.NewTimer(gap)
-					if w.runCtx != nil {
-						select {
-						case <-timer.C:
-						case <-w.runCtx.Done():
-							timer.Stop()
-							return
-						}
-					} else {
-						<-timer.C
-					}
-				}
+	switch dev := wgDev.(type) {
+	case roamingAwgDevice:
+		for _, hexKey := range keys {
+			if err := dev.SendPeerHandshakeInitiation(hexKey); err != nil {
+				_ = dev.ExpirePeerKeypairs(hexKey)
+				log.Debugln("[WG](%s) reset handshake initiation deferred: %v", w.option.Name, err)
 			}
-			w.lastRebindHandshake = time.Now()
-			log.Debugln("[WG](%s) Rebind succeeded, initiating fresh AmneziaWG handshake", w.Name())
-			for _, hexKey := range keys {
-				if err := reinitiateAmneziaPeer(w.device, hexKey); err != nil {
-					log.Debugln("[WG](%s) Rebind handshake initiation deferred: %s", w.Name(), err)
-				}
+		}
+	case *amneziav3.Device:
+		for _, hexKey := range keys {
+			var pk amneziav3.NoisePublicKey
+			if err := pk.FromHex(hexKey); err != nil {
+				continue
 			}
-			return
+			peer := dev.LookupPeer(pk)
+			if peer == nil {
+				continue
+			}
+			if err := peer.SendHandshakeInitiation(false); err != nil {
+				// Reset lastSentHandshake so the very first outbound packet once the
+				// route settles triggers a fresh initiation without a cooldown stall.
+				peer.ExpireCurrentKeypairs()
+				log.Debugln("[WG](%s) reset handshake initiation deferred: %v", w.option.Name, err)
+			}
+		}
+	case *amnezia.Device:
+		for _, hexKey := range keys {
+			var pk amnezia.NoisePublicKey
+			if err := pk.FromHex(hexKey); err != nil {
+				continue
+			}
+			peer := dev.LookupPeer(pk)
+			if peer == nil {
+				continue
+			}
+			if err := peer.SendHandshakeInitiation(false); err != nil {
+				peer.ExpireCurrentKeypairs()
+				log.Debugln("[WG](%s) reset handshake initiation deferred: %v", w.option.Name, err)
+			}
+		}
+	case *device.Device:
+		for _, hexKey := range keys {
+			var pk device.NoisePublicKey
+			if err := pk.FromHex(hexKey); err != nil {
+				continue
+			}
+			peer := dev.LookupPeer(pk)
+			if peer == nil {
+				continue
+			}
+			if err := peer.SendHandshakeInitiation(false); err != nil {
+				peer.ExpireCurrentKeypairs()
+				log.Debugln("[WG](%s) reset handshake initiation deferred: %v", w.option.Name, err)
+			}
 		}
 	}
-
-	log.Debugln("[WG](%s) Rebind succeeded, sending keepalive", w.Name())
-	w.device.SendKeepalivesToPeersWithCurrentKeypair()
 }
 
-// Close implements C.ProxyAdapter
-func (w *WireGuard) Close() error {
-	w.runCancel()
-	w.bindDialer.Reset()
+func (w *WireGuard) sleepInterruptible(d time.Duration) bool {
+	if d <= 0 {
+		return !w.isClosed()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	if w.runCtx == nil {
+		<-timer.C
+		return true
+	}
+	select {
+	case <-timer.C:
+		return w.runCtx.Err() == nil
+	case <-w.runCtx.Done():
+		return false
+	}
+}
+
+func (w *WireGuard) wrapTrackedConn(c C.Conn) C.Conn {
+	return &wgTrackedConn{
+		Conn: c,
+		onClose: func() {
+			w.activeConns.Add(-1)
+		},
+	}
+}
+
+func (w *WireGuard) wrapTrackedPacketConn(pc C.PacketConn) C.PacketConn {
+	return &wgTrackedPacketConn{
+		PacketConn: pc,
+		onClose: func() {
+			w.activeConns.Add(-1)
+		},
+	}
+}
+
+func (w *WireGuard) trackConn(c C.Conn) C.Conn {
+	w.activeConns.Add(1)
+	return w.wrapTrackedConn(c)
+}
+
+func (w *WireGuard) trackPacketConn(pc C.PacketConn) C.PacketConn {
+	w.activeConns.Add(1)
+	return w.wrapTrackedPacketConn(pc)
+}
+
+func (w *WireGuard) ensureBindOpen() {
+	if !w.bindClosed.Load() {
+		return
+	}
+	w.rebindMu.Lock()
+	defer w.rebindMu.Unlock()
+	if !w.bindClosed.Load() || w.isClosed() {
+		return
+	}
 	w.deviceMutex.Lock()
 	wgDevice := w.device
 	w.deviceMutex.Unlock()
-	if wgDevice != nil {
-		wgDevice.Close()
+	if wgDevice == nil {
+		return
 	}
-	return nil
+	w.bindDialer.Reset()
+	// Device is Down(); Up() transitions deviceStateDown -> deviceStateUp and
+	// invokes BindUpdate() + peer.Start() inside upLocked(). Do not call a
+	// second BindUpdate(), which would close the fresh socket and drop initial
+	// keepalive/handshake packets.
+	if err := wgDevice.Up(); err != nil {
+		w.bindClosed.Store(true)
+		log.Warnln("[WG](%s) bring device up on lazy reopen: %v", w.option.Name, err)
+		return
+	}
+	w.bindDialer.Reset()
+	w.bindClosed.Store(false)
+}
+
+// OnNetworkLost brings the WireGuard device down while the host is offline so
+// the outer UDP bind closes and all peer handshake/keepalive timers stop cleanly
+// (0 sockets, 0 Hz wakeups). The device comes back up on the next ResetNetwork()
+// or lazily on the next outbound dial.
+func (w *WireGuard) OnNetworkLost() {
+	if !w.initOk.Load() || w.isClosed() {
+		return
+	}
+	w.rebindMu.Lock()
+	defer w.rebindMu.Unlock()
+	if w.isClosed() {
+		return
+	}
+	w.deviceMutex.Lock()
+	wgDevice := w.device
+	w.deviceMutex.Unlock()
+	if wgDevice == nil || w.bindClosed.Load() {
+		return
+	}
+	w.bindClosed.Store(true)
+	// Unblock any Peer.SendBuffers() sleeping in wgBindDialer.waitBeforeRetry()
+	// under device.net.RLock() so Down() -> closeBindLocked() acquires
+	// device.net.Lock() promptly instead of stalling up to 5s.
+	w.bindDialer.Reset()
+	if err := wgDevice.Down(); err != nil {
+		log.Debugln("[WG](%s) bring device down on network lost: %v", w.option.Name, err)
+	}
+}
+
+// ResetNetwork reopens the device's UDP socket on the current host network.
+// Idle outbounds emit 0 wire packets (for AWG CPS, stale keypairs are expired
+// in memory only so the next real packet initiates CPS in 1 RTT); active
+// outbounds immediately re-initiate AWG CPS (or send keepalives for plain WG)
+// so live streams do not stall on stateful carrier DPI.
+func (w *WireGuard) ResetNetwork() {
+	if !w.initOk.Load() || w.isClosed() {
+		return
+	}
+	w.rebindMu.Lock()
+	defer w.rebindMu.Unlock()
+	if w.isClosed() {
+		return
+	}
+	w.deviceMutex.Lock()
+	wgDevice := w.device
+	w.deviceMutex.Unlock()
+	if wgDevice == nil {
+		return
+	}
+
+	// Chained WireGuard over another proxy: don't eagerly dial chained proxy while idle.
+	if w.option.DialerProxy != "" && w.activeConns.Load() == 0 {
+		if !w.bindClosed.Load() {
+			w.bindClosed.Store(true)
+			w.bindDialer.Reset()
+			if err := wgDevice.Down(); err != nil {
+				log.Debugln("[WG](%s) bring chained device down while idle: %v", w.option.Name, err)
+			}
+		}
+		return
+	}
+
+	wasDown := w.bindClosed.Load()
+	w.bindDialer.Reset()
+	if wasDown {
+		// Transitioning deviceStateDown -> deviceStateUp already invokes
+		// BindUpdate() + peer.Start() inside upLocked(); calling a second
+		// BindUpdate() would close the freshly opened socket and orphan
+		// initial handshakes.
+		if err := wgDevice.Up(); err != nil {
+			w.bindClosed.Store(true)
+			log.Warnln("[WG](%s) bring device up on reset: %v", w.option.Name, err)
+			return
+		}
+	} else {
+		// Online switch (device already Up): refresh the UDP socket only.
+		if err := wgDevice.BindUpdate(); err != nil {
+			w.bindClosed.Store(true)
+			w.bindDialer.Reset()
+			_ = wgDevice.Down()
+			log.Warnln("[WG](%s) reopen socket: %v", w.option.Name, err)
+			return
+		}
+	}
+	w.bindDialer.Reset()
+	w.bindClosed.Store(false)
+
+	active := w.activeConns.Load() > 0
+	if w.hasAwgCps() {
+		if wasDown {
+			// Down() already wiped keypairs via ZeroAndFlushAll(); stay silent
+			// when idle (0 extra wire packets), and initiate AWG CPS directly
+			// when active and persistent-keepalive == 0 (so upLocked() did not
+			// already trigger keepalive/handshake).
+			if active && w.option.PersistentKeepalive == 0 {
+				w.initiateHandshakesWithRollback(wgDevice)
+			}
+			return
+		}
+		if !active {
+			// Idle online switch: expire stale keypairs in memory only (0 wire
+			// packets!). Next real TX triggers AWG CPS (I1..I5 + Junk + Init)
+			// in 1 RTT without wasting LTE RRC tail while idle.
+			w.expireAwgKeypairs(wgDevice)
+			return
+		}
+		// Active streams in flight during online switch: wait 30 ms tai64n/anti-flood
+		// gap (outside deviceMutex!) BEFORE expiring keypairs so active TX during
+		// the wait cannot trigger a premature handshake bypassing the gap, then
+		// expire and send immediate AWG CPS HandshakeInitiation to prevent MTS TSPU stall.
+		if !w.sleepInterruptible(wgMinRebindHandshakeGap) {
+			return
+		}
+		w.expireAwgKeypairs(wgDevice)
+		w.initiateHandshakesWithRollback(wgDevice)
+		return
+	}
+
+	// Standard WireGuard (no AWG CPS): only nudge active streams; 0 packets when idle.
+	if active {
+		if !wasDown {
+			wgDevice.SendKeepalivesToPeersWithCurrentKeypair()
+		} else if w.option.PersistentKeepalive == 0 {
+			// After Down(), keypairs.current is nil so SendKeepalivesToPeersWithCurrentKeypair
+			// would be a no-op; initiate a handshake directly on the fresh bind.
+			w.initiateHandshakesWithRollback(wgDevice)
+		}
+	}
 }
 
 func (w *WireGuard) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
@@ -1129,7 +1474,17 @@ func (w *WireGuard) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 	if err = w.init(ctx); err != nil {
 		return nil, err
 	}
-	w.lastActiveNano.Store(time.Now().UnixNano())
+	// Count in-flight dials as active BEFORE ensureBindOpen/DialTCP so a
+	// concurrent ResetNetwork() never treats an active dial as idle (which
+	// would bring chained WG Down mid-handshake or skip active AWG CPS).
+	w.activeConns.Add(1)
+	transferred := false
+	defer func() {
+		if !transferred {
+			w.activeConns.Add(-1)
+		}
+	}()
+	w.ensureBindOpen()
 	if !metadata.Resolved() || w.resolver != nil {
 		r := resolver.DefaultResolver
 		if w.resolver != nil {
@@ -1148,7 +1503,8 @@ func (w *WireGuard) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 	if conn == nil {
 		return nil, E.New("conn is nil")
 	}
-	return NewConn(conn, w), nil
+	transferred = true
+	return w.wrapTrackedConn(NewConn(conn, w)), nil
 }
 
 func (w *WireGuard) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
@@ -1156,7 +1512,14 @@ func (w *WireGuard) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	if err = w.init(ctx); err != nil {
 		return nil, err
 	}
-	w.lastActiveNano.Store(time.Now().UnixNano())
+	w.activeConns.Add(1)
+	transferred := false
+	defer func() {
+		if !transferred {
+			w.activeConns.Add(-1)
+		}
+	}()
+	w.ensureBindOpen()
 	if err = w.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
@@ -1168,7 +1531,8 @@ func (w *WireGuard) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	if pc == nil {
 		return nil, E.New("packetConn is nil")
 	}
-	return NewPacketConn(pc, w), nil
+	transferred = true
+	return w.wrapTrackedPacketConn(NewPacketConn(pc, w)), nil
 }
 
 func (w *WireGuard) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {

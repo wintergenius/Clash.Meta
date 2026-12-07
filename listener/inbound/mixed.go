@@ -8,7 +8,6 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/mixed"
-	"github.com/metacubex/mihomo/listener/socks"
 	"github.com/metacubex/mihomo/log"
 )
 
@@ -32,7 +31,6 @@ type Mixed struct {
 	*Base
 	config *MixedOption
 	l      []*mixed.Listener
-	lUDP   []*socks.UDPListener
 	udp    bool
 }
 
@@ -70,6 +68,7 @@ func (m *Mixed) Listen(tunnel C.Tunnel) error {
 			Enable:         true,
 			Listen:         addr,
 			AuthStore:      m.config.Users.GetAuthStore(),
+			UDP:            m.udp,
 			Certificate:    m.config.Certificate,
 			PrivateKey:     m.config.PrivateKey,
 			ClientAuthType: m.config.ClientAuthType,
@@ -82,13 +81,6 @@ func (m *Mixed) Listen(tunnel C.Tunnel) error {
 			return err
 		}
 		m.l = append(m.l, l)
-		if m.udp {
-			lUDP, err := socks.NewUDPWithConfig(config, lc, tunnel, m.Additions()...)
-			if err != nil {
-				return err
-			}
-			m.lUDP = append(m.lUDP, lUDP)
-		}
 	}
 	log.Infoln("Mixed(http+socks)[%s] proxy listening at: %s", m.Name(), m.Address())
 	return nil
@@ -101,12 +93,6 @@ func (m *Mixed) Close() error {
 		err := l.Close()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("close tcp listener %s err: %w", l.Address(), err))
-		}
-	}
-	for _, l := range m.lUDP {
-		err := l.Close()
-		if err != nil {
-			errs = append(errs, fmt.Errorf("close udp listener %s err: %w", l.Address(), err))
 		}
 	}
 	if len(errs) > 0 {

@@ -105,8 +105,22 @@ type User struct {
 	Password string
 }
 
+// UDPAssociateHandler binds a per-session UDP socket for an authenticated
+// SOCKS5 UDP ASSOCIATE request and returns its bound address for BND.ADDR:BND.PORT.
+type UDPAssociateHandler func(clientAddr Addr) (bindAddr net.Addr, err error)
+
 // ServerHandshake fast-tracks SOCKS initialization to get target address to connect on server side.
 func ServerHandshake(rw net.Conn, authenticator auth.Authenticator) (addr Addr, command Command, user string, err error) {
+	return ServerHandshakeWithUDPAssociate(rw, authenticator, nil)
+}
+
+// ServerHandshakeWithUDPAssociate performs a RFC 1928/1929 SOCKS5 server handshake,
+// invoking onUDPAssociate after authentication succeeds for CmdUDPAssociate.
+func ServerHandshakeWithUDPAssociate(
+	rw net.Conn,
+	authenticator auth.Authenticator,
+	onUDPAssociate UDPAssociateHandler,
+) (addr Addr, command Command, user string, err error) {
 	// Read RFC 1928 for request and reply structure and sizes.
 	buf := make([]byte, MaxAddrLen)
 	// read VER, NMETHODS, METHODS
@@ -191,18 +205,45 @@ func ServerHandshake(rw net.Conn, authenticator auth.Authenticator) (addr Addr, 
 	}
 
 	switch command {
-	case CmdConnect, CmdUDPAssociate:
+	case CmdConnect:
 		// Acquire server listened address info
 		localAddr := ParseAddrToSocksAddr(rw.LocalAddr())
 		if localAddr == nil {
+			_, _ = rw.Write([]byte{Version, byte(ErrAddressNotSupported), 0, AtypIPv4, 0, 0, 0, 0, 0, 0})
 			err = ErrAddressNotSupported
 		} else {
 			// write VER REP RSV ATYP BND.ADDR BND.PORT
-			_, err = rw.Write(bytes.Join([][]byte{{5, 0, 0}, localAddr}, []byte{}))
+			_, err = rw.Write(bytes.Join([][]byte{{Version, 0, 0}, localAddr}, []byte{}))
 		}
+	case CmdUDPAssociate:
+		if onUDPAssociate == nil {
+			_, _ = rw.Write([]byte{Version, byte(ErrCommandNotSupported), 0, AtypIPv4, 0, 0, 0, 0, 0, 0})
+			err = ErrCommandNotSupported
+			return
+		}
+		var bindAddr net.Addr
+		bindAddr, err = onUDPAssociate(addr)
+		if err != nil {
+			rep := byte(ErrGeneralFailure)
+			var se Error
+			if errors.As(err, &se) {
+				rep = byte(se)
+			}
+			_, _ = rw.Write([]byte{Version, rep, 0, AtypIPv4, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		socksBind := ParseAddrToSocksAddr(bindAddr)
+		if socksBind == nil {
+			_, _ = rw.Write([]byte{Version, byte(ErrAddressNotSupported), 0, AtypIPv4, 0, 0, 0, 0, 0, 0})
+			err = ErrAddressNotSupported
+			return
+		}
+		// write VER REP RSV ATYP BND.ADDR BND.PORT
+		_, err = rw.Write(bytes.Join([][]byte{{Version, 0, 0}, socksBind}, []byte{}))
 	case CmdBind:
 		fallthrough
 	default:
+		_, _ = rw.Write([]byte{Version, byte(ErrCommandNotSupported), 0, AtypIPv4, 0, 0, 0, 0, 0, 0})
 		err = ErrCommandNotSupported
 	}
 

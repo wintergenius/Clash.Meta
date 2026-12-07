@@ -69,6 +69,18 @@ type TuicOption struct {
 	UDPOverStreamVersion int  `proxy:"udp-over-stream-version,omitempty"`
 }
 
+func (t *Tuic) ResetNetwork() {
+	if t.client != nil {
+		t.client.ResetNetwork()
+	}
+}
+
+func (t *Tuic) OnNetworkLost() {
+	if t.client != nil {
+		t.client.ResetNetwork()
+	}
+}
+
 // DialContext implements C.ProxyAdapter
 func (t *Tuic) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	conn, err := t.client.DialContext(ctx, metadata)

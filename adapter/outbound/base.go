@@ -398,9 +398,15 @@ func (p *autoCloseProxyAdapter) ListenPacketContext(ctx context.Context, metadat
 	return pc, nil
 }
 
-func (p *autoCloseProxyAdapter) Rebind() {
-	if rebinder, ok := p.ProxyAdapter.(interface{ Rebind() }); ok {
-		rebinder.Rebind()
+func (p *autoCloseProxyAdapter) ResetNetwork() {
+	if r, ok := p.ProxyAdapter.(interface{ ResetNetwork() }); ok {
+		r.ResetNetwork()
+	}
+}
+
+func (p *autoCloseProxyAdapter) OnNetworkLost() {
+	if h, ok := p.ProxyAdapter.(interface{ OnNetworkLost() }); ok {
+		h.OnNetworkLost()
 	}
 }
 

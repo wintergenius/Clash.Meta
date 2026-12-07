@@ -32,7 +32,6 @@ type Socks struct {
 	config *SocksOption
 	udp    bool
 	stl    []*socks.Listener
-	sul    []*socks.UDPListener
 }
 
 func NewSocks(options *SocksOption) (*Socks, error) {
@@ -61,12 +60,6 @@ func (s *Socks) Close() error {
 			errs = append(errs, fmt.Errorf("close tcp listener %s err: %w", l.Address(), err))
 		}
 	}
-	for _, l := range s.sul {
-		err := l.Close()
-		if err != nil {
-			errs = append(errs, fmt.Errorf("close udp listener %s err: %w", l.Address(), err))
-		}
-	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
@@ -90,6 +83,7 @@ func (s *Socks) Listen(tunnel C.Tunnel) error {
 			Enable:         true,
 			Listen:         addr,
 			AuthStore:      s.config.Users.GetAuthStore(),
+			UDP:            s.udp,
 			Certificate:    s.config.Certificate,
 			PrivateKey:     s.config.PrivateKey,
 			ClientAuthType: s.config.ClientAuthType,
@@ -102,13 +96,6 @@ func (s *Socks) Listen(tunnel C.Tunnel) error {
 			return err
 		}
 		s.stl = append(s.stl, stl)
-		if s.udp {
-			sul, err := socks.NewUDPWithConfig(config, lc, tunnel, s.Additions()...)
-			if err != nil {
-				return err
-			}
-			s.sul = append(s.sul, sul)
-		}
 	}
 
 	log.Infoln("SOCKS[%s] proxy listening at: %s", s.Name(), s.Address())

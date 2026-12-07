@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/component/resolver"
@@ -13,9 +14,39 @@ import (
 )
 
 const (
-	SystemDnsFlushTime   = 5 * time.Minute
-	SystemDnsDeleteTimes = 12 // 12*5 = 60min
+	SystemDnsFlushTime    = 5 * time.Minute
+	SystemDnsDeleteTimes  = 12 // 12*5 = 60min
+	negativeFlushCooldown = 5 * time.Second
 )
+
+// atomicDNSClients provides lock-free copy-on-write storage for platform-pushed
+// system DNS clients (e.g. Android UpdateSystemDNS), preventing slice data races
+// with concurrent DNS queries and ResetConnection().
+type atomicDNSClients struct {
+	ptr atomic.Pointer[[]dnsClient]
+}
+
+func (a *atomicDNSClients) Store(clients []dnsClient) {
+	if len(clients) == 0 {
+		a.ptr.Store(nil)
+		return
+	}
+	copied := append([]dnsClient(nil), clients...)
+	a.ptr.Store(&copied)
+}
+
+func (a *atomicDNSClients) Load() []dnsClient {
+	if p := a.ptr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (a *atomicDNSClients) ResetConnection() {
+	for _, r := range a.Load() {
+		r.ResetConnection()
+	}
+}
 
 type systemDnsClient struct {
 	disableTimes uint32
@@ -23,10 +54,14 @@ type systemDnsClient struct {
 }
 
 type systemClient struct {
-	mu         sync.Mutex
-	dnsClients map[string]*systemDnsClient
-	lastFlush  time.Time
-	defaultNS  []dnsClient
+	mu           sync.Mutex
+	dnsClients   map[string]*systemDnsClient
+	lastFlush    time.Time
+	lastNegFlush time.Time
+	lastNegErr   error
+	justReset    bool
+	readConfig   func() ([]string, error)
+	defaultNS    []dnsClient
 }
 
 func (c *systemClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {

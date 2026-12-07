@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -230,30 +231,110 @@ func RuleProviders() map[string]P.RuleProvider {
 func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
 	configMux.Lock()
 	oldProxies := proxies
+	oldProviders := providers
 	proxies = newProxies
 	providers = newProviders
 	invalidateAllProxies()
 	configMux.Unlock()
-	closeReplacedProxies(oldProxies, newProxies)
+	closeReplacedStatefulOutbounds(oldProxies, oldProviders, newProxies, newProviders)
 }
 
-// closeReplacedProxies releases the outbounds a config reload dropped or
-// rebuilt. Without it a replaced outbound lives until the garbage collector
-// reaches it, and while it lives it keeps its sockets and timers: a WireGuard
-// outbound keeps handshaking with the server and steals the session from its
-// successor every few seconds (GhostHop A31-BUG-4). Every reload builds fresh
-// outbound instances, so an old proxy is kept only if the new map still holds
-// the very same instance.
-func closeReplacedProxies(oldProxies, newProxies map[string]C.Proxy) {
-	for name, old := range oldProxies {
-		if old == nil {
+func isStatefulL3Outbound(t C.AdapterType) bool {
+	switch t {
+	case C.WireGuard, C.Tailscale, C.ZeroTier, C.EasyTier:
+		return true
+	default:
+		return false
+	}
+}
+
+// closeReplacedStatefulOutbounds deterministically closes stateful L3 outbounds
+// (WireGuard, Tailscale, ZeroTier, EasyTier) that were dropped or replaced on
+// reload across both top-level proxies and proxy-providers. Without it, a
+// replaced WireGuard/AmneziaWG device lives until GC and steals the server
+// session from its successor (A31-BUG-4). Stateless proxies are left untouched
+// so autoCloseProxyAdapter drains in-flight streams gracefully.
+func closeReplacedStatefulOutbounds(
+	oldProxies map[string]C.Proxy,
+	oldProviders map[string]P.ProxyProvider,
+	newProxies map[string]C.Proxy,
+	newProviders map[string]P.ProxyProvider,
+) {
+	retained := make(map[C.ProxyAdapter]struct{})
+	markRetained := func(proxy C.Proxy) {
+		if proxy == nil {
+			return
+		}
+		if a := proxy.Adapter(); a != nil {
+			retained[a] = struct{}{}
+		}
+	}
+	for _, proxy := range newProxies {
+		markRetained(proxy)
+	}
+	retainedProviders := make(map[P.ProxyProvider]struct{}, len(newProviders))
+	for _, provider := range newProviders {
+		if provider == nil {
 			continue
 		}
-		if kept, ok := newProxies[name]; ok && kept == old {
+		retainedProviders[provider] = struct{}{}
+		for _, proxy := range provider.Proxies() {
+			markRetained(proxy)
+		}
+	}
+
+	// Close replaced providers BEFORE reading their final Proxies() snapshot so
+	// any concurrent Fetcher update sees bp.closed == true and closes newly
+	// parsed stateful L3 outbounds instead of installing orphaned WireGuard
+	// devices after reload.
+	closedProviders := make(map[P.ProxyProvider]struct{})
+	for _, provider := range oldProviders {
+		if provider == nil {
 			continue
 		}
-		if err := old.Close(); err != nil {
-			log.Warnln("Close replaced proxy [%s] failed: %s", name, err)
+		if _, kept := retainedProviders[provider]; kept {
+			continue
+		}
+		if _, done := closedProviders[provider]; done {
+			continue
+		}
+		closedProviders[provider] = struct{}{}
+		if closer, ok := provider.(io.Closer); ok {
+			if err := closer.Close(); err != nil {
+				log.Warnln("Close replaced proxy provider [%s] failed: %s", provider.Name(), err)
+			}
+		}
+	}
+
+	closed := make(map[C.ProxyAdapter]struct{})
+	closeIfReplaced := func(proxy C.Proxy) {
+		if proxy == nil {
+			return
+		}
+		a := proxy.Adapter()
+		if a == nil || !isStatefulL3Outbound(a.Type()) {
+			return
+		}
+		if _, kept := retained[a]; kept {
+			return
+		}
+		if _, done := closed[a]; done {
+			return
+		}
+		closed[a] = struct{}{}
+		if err := a.Close(); err != nil {
+			log.Warnln("Close replaced stateful outbound [%s] failed: %s", a.Name(), err)
+		}
+	}
+	for _, proxy := range oldProxies {
+		closeIfReplaced(proxy)
+	}
+	for _, provider := range oldProviders {
+		if provider == nil {
+			continue
+		}
+		for _, proxy := range provider.Proxies() {
+			closeIfReplaced(proxy)
 		}
 	}
 }
@@ -496,6 +577,7 @@ func handleUDPConn(packet C.PacketAdapter) {
 				logMetadataErr(metadata, rule, proxy, err)
 			})
 			if err != nil {
+				notifyDialFailure(metadata, rule, proxy, err)
 				return nil, nil, err
 			}
 			logMetadata(metadata, rule, rawPc)
@@ -632,6 +714,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 		logMetadataErr(metadata, rule, proxy, err)
 	})
 	if err != nil {
+		notifyDialFailure(metadata, rule, proxy, err)
 		return
 	}
 	logMetadata(metadata, rule, remoteConn)

@@ -38,12 +38,6 @@ type BrutalOption struct {
 	Down    string `proxy:"down,omitempty"`
 }
 
-func (s *SingMux) Rebind() {
-	if rebinder, ok := s.ProxyAdapter.(interface{ Rebind() }); ok {
-		rebinder.Rebind()
-	}
-}
-
 func (s *SingMux) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 	c, err := s.client.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
 	if err != nil {
@@ -87,6 +81,18 @@ func (s *SingMux) ProxyInfo() C.ProxyInfo {
 	info := s.ProxyAdapter.ProxyInfo()
 	info.SMUX = true
 	return info
+}
+
+func (s *SingMux) ResetNetwork() {
+	if r, ok := s.ProxyAdapter.(interface{ ResetNetwork() }); ok {
+		r.ResetNetwork()
+	}
+}
+
+func (s *SingMux) OnNetworkLost() {
+	if h, ok := s.ProxyAdapter.(interface{ OnNetworkLost() }); ok {
+		h.OnNetworkLost()
+	}
 }
 
 // Close implements C.ProxyAdapter

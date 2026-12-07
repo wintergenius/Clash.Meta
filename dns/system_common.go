@@ -16,9 +16,20 @@ func (c *systemClient) getDnsClients() ([]dnsClient, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var err error
-	if time.Since(c.lastFlush) > SystemDnsFlushTime {
+	shouldRefresh := time.Since(c.lastFlush) > SystemDnsFlushTime
+	if shouldRefresh && !c.lastNegFlush.IsZero() && time.Since(c.lastNegFlush) < negativeFlushCooldown {
+		shouldRefresh = false
+		err = c.lastNegErr
+	}
+	if shouldRefresh {
+		postReset := c.justReset
+		c.justReset = false
+		readCfg := c.readConfig
+		if readCfg == nil {
+			readCfg = dnsReadConfig
+		}
 		var nameservers []string
-		if nameservers, err = dnsReadConfig(); err == nil {
+		if nameservers, err = readCfg(); err == nil {
 			log.Debugln("[DNS] system dns update to %s", nameservers)
 			for _, addr := range nameservers {
 				if resolver.IsSystemDnsBlacklisted(addr) {
@@ -55,7 +66,15 @@ func (c *systemClient) getDnsClients() ([]dnsClient, error) {
 			}
 			if available > 0 {
 				c.lastFlush = time.Now()
+				c.lastNegFlush = time.Time{}
+				c.lastNegErr = nil
+			} else if !postReset {
+				c.lastNegFlush = time.Now()
+				c.lastNegErr = nil
 			}
+		} else if !postReset {
+			c.lastNegFlush = time.Now()
+			c.lastNegErr = err
 		}
 	}
 	dnsClients := make([]dnsClient, 0, len(c.dnsClients))
@@ -70,4 +89,21 @@ func (c *systemClient) getDnsClients() ([]dnsClient, error) {
 	return nil, err
 }
 
-func (c *systemClient) ResetConnection() {}
+func (c *systemClient) ResetConnection() {
+	c.mu.Lock()
+	c.lastFlush = time.Time{}
+	c.lastNegFlush = time.Time{}
+	c.lastNegErr = nil
+	c.justReset = true
+	clients := make([]dnsClient, 0, len(c.dnsClients))
+	for _, sdc := range c.dnsClients {
+		if sdc.disableTimes == 0 {
+			sdc.disableTimes = 1
+		}
+		clients = append(clients, sdc.dnsClient)
+	}
+	c.mu.Unlock()
+	for _, r := range clients {
+		r.ResetConnection()
+	}
+}
