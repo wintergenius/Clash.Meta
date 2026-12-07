@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	N "github.com/metacubex/mihomo/common/net"
@@ -24,9 +25,14 @@ import (
 )
 
 type Listener struct {
-	listener net.Listener
-	addr     string
-	closed   bool
+	listener   net.Listener
+	addr       string
+	closed     atomic.Bool
+	ctx        context.Context
+	cancel     context.CancelFunc
+	lc         C.InboundListenConfig
+	udpEnabled bool
+	udpLimiter *socks.UDPSessionLimiter
 }
 
 // RawAddress implements C.Listener
@@ -41,12 +47,15 @@ func (l *Listener) Address() string {
 
 // Close implements C.Listener
 func (l *Listener) Close() error {
-	l.closed = true
+	l.closed.Store(true)
+	if l.cancel != nil {
+		l.cancel()
+	}
 	return l.listener.Close()
 }
 
 func New(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
-	return NewWithConfig(LC.AuthServer{Enable: true, Listen: addr, AuthStore: authStore.Default}, inbound.NewListenConfig(), tunnel, additions...)
+	return NewWithConfig(LC.AuthServer{Enable: true, Listen: addr, AuthStore: authStore.Default, UDP: true}, inbound.NewListenConfig(), tunnel, additions...)
 }
 
 func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
@@ -70,6 +79,7 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
 	if config.Certificate != "" && config.PrivateKey != "" {
 		certLoader, err := ca.NewTLSKeyPairLoader(config.Certificate, config.PrivateKey)
 		if err != nil {
+			_ = l.Close()
 			return nil, err
 		}
 		tlsConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -79,6 +89,7 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
 		if config.EchKey != "" {
 			err = ech.LoadECHKey(config.EchKey, tlsConfig)
 			if err != nil {
+				_ = l.Close()
 				return nil, err
 			}
 		}
@@ -92,19 +103,23 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
 	if tlsConfig.ClientAuth == tls.VerifyClientCertIfGiven || tlsConfig.ClientAuth == tls.RequireAndVerifyClientCert {
 		pool, err := ca.LoadCertificates(config.ClientAuthCert)
 		if err != nil {
+			_ = l.Close()
 			return nil, err
 		}
 		tlsConfig.ClientCAs = pool
 	}
 	if config.RealityConfig.PrivateKey != "" {
 		if tlsConfig.GetCertificate != nil {
+			_ = l.Close()
 			return nil, errors.New("certificate is unavailable in reality")
 		}
 		if tlsConfig.ClientAuth != tls.NoClientCert {
+			_ = l.Close()
 			return nil, errors.New("client-auth is unavailable in reality")
 		}
 		realityBuilder, err = config.RealityConfig.Build(tunnel)
 		if err != nil {
+			_ = l.Close()
 			return nil, err
 		}
 	}
@@ -115,15 +130,21 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
 		l = tls.NewListener(l, tlsConfig)
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	ml := &Listener{
-		listener: l,
-		addr:     config.Listen,
+		listener:   l,
+		addr:       config.Listen,
+		ctx:        ctx,
+		cancel:     cancel,
+		lc:         lc,
+		udpEnabled: config.UDP,
+		udpLimiter: socks.NewUDPSessionLimiter(socks.MaxConcurrentUDPSessions()),
 	}
 	go func() {
 		for {
 			c, err := ml.listener.Accept()
 			if err != nil {
-				if ml.closed {
+				if ml.closed.Load() {
 					break
 				}
 				continue
@@ -138,18 +159,27 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
 					store = authStore.Nil
 				}
 			}
-			go handleConn(c, tunnel, store, additions...)
+			go handleConn(ml.ctx, c, tunnel, store, ml.lc, ml.udpEnabled, ml.udpLimiter, additions...)
 		}
 	}()
 
 	return ml, nil
 }
 
-func handleConn(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
+func handleConn(
+	ctx context.Context,
+	conn net.Conn,
+	tunnel C.Tunnel,
+	store auth.AuthStore,
+	lc C.InboundListenConfig,
+	udpEnabled bool,
+	udpLimiter *socks.UDPSessionLimiter,
+	additions ...inbound.Addition,
+) {
 	bufConn := N.NewBufferedConn(conn)
 	head, err := bufConn.Peek(1)
 	if err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return
 	}
 
@@ -157,7 +187,7 @@ func handleConn(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions 
 	case socks4.Version:
 		socks.HandleSocks4(bufConn, tunnel, store, additions...)
 	case socks5.Version:
-		socks.HandleSocks5(bufConn, tunnel, store, additions...)
+		socks.HandleSocks5WithOptions(ctx, bufConn, tunnel, store, lc, udpEnabled, udpLimiter, additions...)
 	default:
 		http.HandleConn(bufConn, tunnel, store, additions...)
 	}

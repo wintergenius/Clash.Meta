@@ -107,7 +107,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	//updateListeners(cfg.General, cfg.Listeners, force)
 	//updateTun(cfg.General) // tun should not care "force"
 	updateIPTables(cfg)
-	updateTunnels(cfg.Tunnels)
+	//updateTunnels(cfg.Tunnels)
 
 	tunnel.OnInnerLoading()
 
@@ -298,9 +298,9 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		resolver.DirectHostResolver = r.Resolver
 	}
 
-	lc := inbound.NewListenConfig()
-	lc.SetRouteMark(c.ListenRoutingMark)
-	dns.ReCreateServer(c.Listen, lc, s)
+	if c.Listen == "" {
+		dns.ReCreateServer("", nil, nil)
+	}
 }
 
 func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
@@ -533,6 +533,8 @@ func updateIPTables(cfg *config.Config) {
 }
 
 func Shutdown() {
+	dns.ReCreateServer("", nil, nil)
+	listener.StopListener()
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()

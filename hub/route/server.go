@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -105,17 +106,6 @@ func SetUIPath(path string) {
 func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 	r := chi.NewRouter()
 	cors.Apply(r)
-	if isDebug {
-		r.Mount("/debug", func() http.Handler {
-			r := chi.NewRouter()
-			r.Put("/gc", func(w http.ResponseWriter, r *http.Request) {
-				debug.FreeOSMemory()
-			})
-			handler := middleware.Profiler
-			r.Mount("/", handler())
-			return r
-		}())
-	}
 	r.Group(func(r chi.Router) {
 		if secret != "" {
 			r.Use(authentication(secret))
@@ -138,6 +128,19 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 		if !embedMode { // disallow restart in embed mode
 			r.Mount("/restart", restartRouter())
 		}
+		if isDebug && !embedMode {
+			r.Mount("/debug", func() http.Handler {
+				dr := chi.NewRouter()
+				dr.Put("/gc", func(w http.ResponseWriter, r *http.Request) {
+					debug.FreeOSMemory()
+				})
+				dr.Mount("/", middleware.Profiler())
+				return dr
+			}())
+		}
+		if len(dohServer) > 0 && dohServer[0] == '/' {
+			r.Mount(dohServer, dohRouter())
+		}
 		r.Mount("/upgrade", upgradeRouter())
 		addExternalRouters(r)
 
@@ -151,9 +154,6 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 				fs.ServeHTTP(w, r)
 			})
 		})
-	}
-	if len(dohServer) > 0 && dohServer[0] == '/' {
-		r.Mount(dohServer, dohRouter())
 	}
 
 	return r
@@ -259,7 +259,7 @@ func startUnix(cfg *Config) {
 
 		dir := filepath.Dir(addr)
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
 				log.Errorln("External controller unix listen error: %s", err)
 				return
 			}
@@ -281,7 +281,12 @@ func startUnix(cfg *Config) {
 			log.Errorln("External controller unix listen error: %s", err)
 			return
 		}
-		_ = os.Chmod(addr, 0o666)
+		if err := os.Chmod(addr, 0o600); err != nil && runtime.GOOS != "windows" {
+			_ = l.Close()
+			_ = os.Remove(addr)
+			log.Errorln("External controller unix chmod error: %s", err)
+			return
+		}
 		log.Infoln("RESTful API unix listening at: %s", l.Addr().String())
 
 		server := &http.Server{
